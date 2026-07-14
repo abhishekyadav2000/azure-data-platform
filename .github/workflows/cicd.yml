@@ -1,0 +1,101 @@
+name: CI/CD Pipeline
+
+# End-to-end pipeline: lint -> test -> run ETL with data-quality gate ->
+# validate infrastructure -> deploy to Azure. Deploy only runs on main after
+# every prior stage (including the data-quality gate) passes.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  # ----------------------------------------------------------------- lint + test
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install ruff pytest
+
+      - name: Lint (ruff)
+        run: ruff check src/ tests/
+
+      - name: Unit tests
+        run: pytest tests/ -q
+
+  # ------------------------------------------------------- ETL + data-quality gate
+  data-quality-gate:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: |
+          pip install -r requirements.txt
+      - name: Generate sample data
+        run: python scripts/generate_sample_data.py --rows 5000
+      - name: Run ETL (fails build if quality checks fail)
+        run: python -m src.etl.pipeline --input data/raw/sales_raw.csv
+      - name: Upload processed artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: processed-data
+          path: data/processed/
+
+  # ------------------------------------------------------------ validate infra IaC
+  validate-infra:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bicep lint / build
+        run: az bicep build --file infra/main.bicep
+
+  # ------------------------------------------------------------------- deploy
+  deploy:
+    needs: [data-quality-gate, validate-infra]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      # Requires repo secret AZURE_CREDENTIALS (service principal JSON).
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Provision infrastructure (Bicep)
+        uses: azure/arm-deploy@v2
+        with:
+          resourceGroupName: rg-data-platform
+          template: infra/main.bicep
+          parameters: sqlAdminPassword=${{ secrets.SQL_ADMIN_PASSWORD }}
+
+      - name: Deploy dashboard to App Service
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ vars.AZURE_WEBAPP_NAME }}
+          package: .
+
+      - name: Summary
+        run: echo "Deployed ETL + dashboard to Azure. Quality gate passed."
